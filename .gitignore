@@ -1,0 +1,15 @@
+# 运行时日志与本地配置文件（因人而异，不建议入库）
+StealthLine.log
+StealthLine.config.ini
+*.tmp
+
+# 旧版遗留二进制（已更名为 StealthLine.exe）
+LineReader.exe
+
+# 本地测试用的书籍文档（体积较大且可能涉及版权，默认不提交；如需共享示例书可删除下一行）
+books/
+
+# Windows 与编辑器临时文件
+Thumbs.db
+Desktop.ini
+.vs/
