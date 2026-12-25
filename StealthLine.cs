@@ -132,6 +132,10 @@ namespace StealthLine
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern short GetKeyState(int nVirtKey);
         private const int SW_SHOWNOACTIVATE = 4;
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -254,6 +258,7 @@ namespace StealthLine
         private int autoHideSeconds;          // 旧版本“鼠标离开 N 秒隐藏”的秒数（仅保留配置兼容，不再使用）
         private int modalDepth;               // >0 表示菜单/对话框打开中，暂停自动隐藏
         private bool hiddenByAuto;            // 当前是否处于自动隐藏状态
+        private bool isClosing;               // 正在关闭窗口：关闭期间禁止再触发自动隐藏/托盘重建
         private DateTime autoHideSuppressUntil; // 启动/唤回后的短暂宽限期，期间不隐藏
         private Rectangle autoHideRevealBounds; // 隐藏前保存的命中区域，避免 Hide 后 Bounds 判断失效
         private bool globalRevealHotKeyRegistered;
@@ -262,12 +267,19 @@ namespace StealthLine
         private const int WM_TRAYICON = 0x8001;   // WM_APP + 1：托盘图标回调消息
         private const int TRAY_ICON_ID = 1;
         private const int NIM_ADD = 0;
+        private const int NIM_MODIFY = 1;
         private const int NIM_DELETE = 2;
         private const int NIM_SETVERSION = 4;
         private const int NIF_MESSAGE = 0x01;
         private const int NIF_ICON = 0x02;
         private const int NIF_TIP = 0x04;
+        private const int NIF_STATE = 0x08;
+        private const int NIS_HIDDEN = 0x01;
         private const uint NOTIFYICON_VERSION_4 = 4;
+        private const int NIN_SELECT = 0x0400;      // WM_USER + 0：键盘/辅助功能选中托盘图标
+        private const int NIN_KEYSELECT = 0x0401;   // WM_USER + 1：键盘按键选中托盘图标
+        private const int WM_NULL = 0x0000;
+        private const int VK_SPACE = 0x20;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct NOTIFYICONDATAW
@@ -299,24 +311,79 @@ namespace StealthLine
         /// <summary>把托盘图标注册进通知区域；失败时把 Win32 错误码写进日志。</summary>
         private void AddTrayIcon()
         {
+            if (isClosing || IsDisposed || Disposing) return;
             if (trayIconAdded || !IsHandleCreated || trayIconImage == null) return;
+            IntPtr hIcon;
+            try { hIcon = trayIconImage.Handle; }
+            catch { trayIconImage = null; return; } // 图标已释放（如关闭阶段）则不再注册
             var data = new NOTIFYICONDATAW();
             data.cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATAW));
             data.hWnd = Handle;
             data.uID = TRAY_ICON_ID;
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.uCallbackMessage = WM_TRAYICON;
-            data.hIcon = trayIconImage.Handle;
+            data.hIcon = hIcon;
             data.szTip = "StealthLine";
             bool ok = Shell_NotifyIcon(NIM_ADD, ref data);
             int err = Marshal.GetLastWin32Error();
             if (ok)
             {
+                // 收进任务栏 ^ 隐藏托盘（隐藏的图标折叠面板）内显示，不铺在任务栏可见区域。
+                // 注意：必须 dwState=0、dwStateMask=NIS_HIDDEN 清除隐藏标记；
+                // 若 dwState 设为 1 会把按钮本身置成 TBSTATE_HIDDEN（在折叠面板里也看不见）。
+                data.uFlags = NIF_STATE;
+                data.dwState = 0;
+                data.dwStateMask = NIS_HIDDEN;
+                Shell_NotifyIcon(NIM_MODIFY, ref data);
+
                 data.uVersion = (int)NOTIFYICON_VERSION_4;
                 Shell_NotifyIcon(NIM_SETVERSION, ref data);
                 trayIconAdded = true;
+                LogLine("托盘图标注册: ok=True hwnd=" + Handle);
             }
-            LogLine("托盘图标注册: ok=" + ok + " win32Error=" + err + " hwnd=" + Handle);
+            else
+            {
+                string extra = err == 5
+                    ? "（UIPI 拒绝跨完整性消息：当前进程完整性=" + IntegrityLevelName() + "，低于 explorer 的普通级别，请复制到桌面等普通目录后双击启动）"
+                    : "";
+                LogLine("托盘图标注册: ok=False win32Error=" + err + " hwnd=" + Handle + extra);
+            }
+        }
+
+        /// <summary>
+        /// 确保托盘图标已注册到通知区域并安排一次复查。
+        /// 开启“失焦时自动隐藏”和实际进入隐藏前都会调用，保证隐藏后在任务栏 ^ 隐藏托盘里能找到图标。
+        /// </summary>
+        private void EnsureTrayIcon()
+        {
+            trayVerifyRetries = 0;
+            if (!trayIconAdded) AddTrayIcon();
+            ScheduleTrayVerify();
+        }
+
+        /// <summary>查询当前托盘图标在通知区域（含 ^ 隐藏托盘）中的屏幕矩形。</summary>
+        private bool TryGetTrayRect(out TrayNotifyRect rect)
+        {
+            rect = new TrayNotifyRect();
+            if (!trayIconAdded || !IsHandleCreated) return false;
+            TrayNotifyIcon identifier = new TrayNotifyIcon();
+            identifier.Size = Marshal.SizeOf(typeof(TrayNotifyIcon));
+            identifier.Handle = Handle;
+            identifier.Id = TRAY_ICON_ID;
+            int hr = Shell_NotifyIconGetRect(ref identifier, out rect);
+            return hr == 0 && rect.Right > rect.Left && rect.Bottom > rect.Top;
+        }
+
+        /// <summary>查询 Shell_NotifyIconGetRect 的原始 HRESULT（S_OK=0 可见区，S_FALSE=1 位于 ^ 隐藏托盘，负数=未注册）。</summary>
+        private int GetTrayNotifyHr(out TrayNotifyRect rect)
+        {
+            rect = new TrayNotifyRect();
+            if (!trayIconAdded || !IsHandleCreated) return unchecked((int)0x80004005);
+            TrayNotifyIcon identifier = new TrayNotifyIcon();
+            identifier.Size = Marshal.SizeOf(typeof(TrayNotifyIcon));
+            identifier.Handle = Handle;
+            identifier.Id = TRAY_ICON_ID;
+            return Shell_NotifyIconGetRect(ref identifier, out rect);
         }
 
         /// <summary>从通知区域移除托盘图标（窗口句柄销毁前必须移除，否则会残留）。</summary>
@@ -346,15 +413,18 @@ namespace StealthLine
                 trayVerifyTimer.Dispose();
                 trayVerifyTimer = null;
                 if (!IsHandleCreated) return;
-                TrayNotifyIcon identifier = new TrayNotifyIcon();
-                identifier.Size = Marshal.SizeOf(typeof(TrayNotifyIcon));
-                identifier.Handle = Handle;
-                identifier.Id = TRAY_ICON_ID;
                 TrayNotifyRect rect;
-                int hr = Shell_NotifyIconGetRect(ref identifier, out rect);
-                LogLine("托盘图标复查: hr=0x" + hr.ToString("X8")
-                    + (hr == 0 ? " rect=" + rect.Left + "," + rect.Top + "," + rect.Right + "," + rect.Bottom : ""));
-                if (hr < 0 && trayVerifyRetries++ < 4)
+                int hr = GetTrayNotifyHr(out rect);
+                // hr=0(S_OK) 表示在可见通知区，hr=1(S_FALSE) 表示在 ^ 隐藏托盘内，均为正常存在；
+                // 只有 hr<0（如 E_FAIL 0x80004005）才说明真的没注册上，需要重试。
+                bool found = hr >= 0;
+                LogLine("托盘图标复查: hr=0x" + hr.ToString("X8") + " found=" + found
+                    + (found ? " rect=" + rect.Left + "," + rect.Top + "," + rect.Right + "," + rect.Bottom : ""));
+                if (found)
+                {
+                    trayVerifyRetries = 0;
+                }
+                else if (trayVerifyRetries++ < 4)
                 {
                     RemoveTrayIcon();
                     AddTrayIcon();
@@ -373,36 +443,51 @@ namespace StealthLine
         /// 读取当前进程的完整性级别（Low/Medium/High）。托盘图标注册失败（Win32 错误 5）
         /// 最常见的原因就是进程完整性低于 explorer：跨完整性发窗口消息会被 UIPI 拒绝。
         /// </summary>
-        private static string IntegrityLevelName()
+        private static bool TryGetIntegrityRid(out int rid)
         {
+            rid = -1;
             IntPtr token = IntPtr.Zero, buffer = IntPtr.Zero;
             try
             {
-                if (!OpenProcessToken(GetCurrentProcess(), 0x0008 /*TOKEN_QUERY*/, out token)) return "未知";
+                if (!OpenProcessToken(GetCurrentProcess(), 0x0008 /*TOKEN_QUERY*/, out token)) return false;
                 int size;
                 GetTokenInformation(token, 25 /*TokenIntegrityLevel*/, IntPtr.Zero, 0, out size);
-                if (size <= 0) return "未知";
+                if (size <= 0) return false;
                 buffer = Marshal.AllocHGlobal(size);
-                if (!GetTokenInformation(token, 25, buffer, size, out size)) return "未知";
+                if (!GetTokenInformation(token, 25, buffer, size, out size)) return false;
                 IntPtr sid = Marshal.ReadIntPtr(buffer);
                 int count = Marshal.ReadByte(sid, 1);
-                int rid = Marshal.ReadInt32(sid, 8 + (count - 1) * 4);
-                switch (rid)
-                {
-                    case 0x0000: return "Untrusted";
-                    case 0x1000: return "Low（低完整性）";
-                    case 0x2000: return "Medium（普通）";
-                    case 0x3000: return "High（管理员）";
-                    case 0x4000: return "System";
-                    default: return "0x" + rid.ToString("X");
-                }
+                rid = Marshal.ReadInt32(sid, 8 + (count - 1) * 4);
+                return true;
             }
-            catch { return "未知"; }
+            catch { return false; }
             finally
             {
                 if (token != IntPtr.Zero) CloseHandle(token);
                 if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
             }
+        }
+
+        private static string IntegrityLevelName()
+        {
+            int rid;
+            if (!TryGetIntegrityRid(out rid)) return "未知";
+            switch (rid)
+            {
+                case 0x0000: return "Untrusted";
+                case 0x1000: return "Low（低完整性）";
+                case 0x2000: return "Medium（普通）";
+                case 0x3000: return "High（管理员）";
+                case 0x4000: return "System";
+                default: return "0x" + rid.ToString("X");
+            }
+        }
+
+        /// <summary>当前进程是否低于 explorer 的普通完整性（低完整性下 Shell_NotifyIcon 会被 UIPI 拒绝，返回错误 5）。</summary>
+        private static bool IsBelowMediumIntegrity()
+        {
+            int rid;
+            return TryGetIntegrityRid(out rid) && rid >= 0 && rid < 0x2000;
         }
 
         /// <summary>把诊断信息写到程序目录下的 StealthLine.log（配置目录可能不可写，这里一定能写）。</summary>
@@ -598,12 +683,14 @@ namespace StealthLine
 
             DragEnter += OnDragEnter;
             DragDrop += OnDragDrop;
+            FormClosing += delegate { isClosing = true; };
             FormClosed += delegate
             {
-
+                isClosing = true;
+                if (trayVerifyTimer != null) { trayVerifyTimer.Stop(); trayVerifyTimer.Dispose(); trayVerifyTimer = null; }
                 RemoveTrayIcon();                       // 否则托盘图标会残留
-                if (trayMenu != null) trayMenu.Dispose();
-                if (trayIconImage != null) trayIconImage.Dispose();
+                if (trayMenu != null) { trayMenu.Dispose(); trayMenu = null; }
+                if (trayIconImage != null) { trayIconImage.Dispose(); trayIconImage = null; }
                 SaveSettings();
             };
 
@@ -714,8 +801,7 @@ namespace StealthLine
             // 否则程序刚启动就会立刻把自己藏起来，看起来像“打不开”。
             autoHideSuppressUntil = DateTime.UtcNow.AddMilliseconds(1500);
             // 托盘图标有时在“主窗口首次显示之前”注册不到通知区域：显示后补注册并复查
-            AddTrayIcon();
-            ScheduleTrayVerify();
+            EnsureTrayIcon();
             if (taskbarDocked) ApplyTaskbarDockPosition();
             if (transparent)
             {
@@ -740,6 +826,7 @@ namespace StealthLine
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            if (isClosing || IsDisposed || Disposing) return;
             // 全局唤回快捷键：窗口隐藏且失焦时仍可收到 WM_HOTKEY。
             globalRevealHotKeyRegistered = RegisterHotKey(Handle, GLOBAL_REVEAL_HOTKEY_ID,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.R);
@@ -1767,14 +1854,18 @@ namespace StealthLine
                 // 只按“失焦”（点击软件以外的区域）隐藏：鼠标移开文字条不会隐藏，
                 // 因此这里不需要定时器兜底，避免任何“鼠标离开多久后隐藏”的行为。
                 SaveSettings();
-                LogLine("开启失焦隐藏: trayIconAdded=" + trayIconAdded + " hotkey=" + globalRevealHotKeyRegistered);
+                EnsureTrayIcon(); // 开启时立即确保托盘图标已注册并复查，隐藏后可在任务栏 ^ 隐藏托盘找到
+                LogLine("开启失焦隐藏: trayIconAdded=" + trayIconAdded + " hotkey=" + globalRevealHotKeyRegistered
+                    + " 完整性=" + IntegrityLevelName());
                 if (!trayIconAdded)
                     RunModal(delegate
                     {
-                        return MessageBox.Show(this,
-                            "托盘图标没能注册到通知区域（详见程序目录下的 StealthLine.log）。\n"
-                            + "窗口隐藏后仍可按 Ctrl+Alt+R 唤回。",
-                            "失焦时隐藏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        string msg = IsBelowMediumIntegrity()
+                            ? "当前程序运行在低完整性级别（由沙盒启动，或所在目录带有低完整性安全标签），Windows 安全机制阻止了托盘图标注册。\n"
+                              + "请把 StealthLine.exe 复制到桌面等普通目录后双击启动，隐藏后即可在任务栏 ^ 隐藏托盘内看到图标。\n\n"
+                              + "本次隐藏后仍可按 Ctrl+Alt+R 唤回窗口。"
+                            : "托盘图标没能注册到通知区域（详见程序目录下的 StealthLine.log）。\n窗口隐藏后仍可按 Ctrl+Alt+R 唤回。";
+                        return MessageBox.Show(this, msg, "失焦时隐藏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     });
             }
             else
@@ -1788,6 +1879,7 @@ namespace StealthLine
         /// <summary>从自动隐藏状态恢复窗口，并强制刷新普通/透明模式的文字内容。</summary>
         private void RevealFromAutoHide()
         {
+            if (isClosing || IsDisposed || Disposing) return;
             hiddenByAuto = false;
             if (autoHideRevealBounds.Width > 0 && autoHideRevealBounds.Height > 0)
                 Bounds = autoHideRevealBounds;
@@ -1808,6 +1900,7 @@ namespace StealthLine
         /// <summary>Ctrl+Alt+R 全局唤回：即使窗口已隐藏且当前焦点在其他程序，也能显示回显区。</summary>
         private void RevealFromGlobalHotKey()
         {
+            if (isClosing || IsDisposed || Disposing) return;
             if (hiddenByAuto)
             {
                 RevealFromAutoHide();
@@ -1852,15 +1945,30 @@ namespace StealthLine
         {
             int message = (int)(lParam.ToInt64() & 0xFFFF);
             if (message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK) RevealFromTray();
-            else if (message == WM_RBUTTONUP || message == WM_CONTEXTMENU) ShowTrayMenu();
+            else if (message == NIN_SELECT) RevealFromTray();
+            else if (message == NIN_KEYSELECT)
+            {
+                // 空格键弹出菜单，回车直接唤回窗口
+                if (GetKeyState(VK_SPACE) < 0) ShowTrayMenu(true);
+                else RevealFromTray();
+            }
+            else if (message == WM_RBUTTONUP) ShowTrayMenu(false);
+            else if (message == WM_CONTEXTMENU) ShowTrayMenu(true);
         }
 
         /// <summary>弹出托盘右键菜单（不依赖 NotifyIcon 组件）。</summary>
-        private void ShowTrayMenu()
+        private void ShowTrayMenu(bool fromKeyboard)
         {
             if (trayMenu == null || trayMenu.Visible) return;
-            Activate();
-            trayMenu.Show(Cursor.Position);
+            // 先让窗口取得前台权限再弹出菜单：否则主窗口隐藏时菜单可能无法自动失焦关闭，
+            // 卡在 trayMenu.Visible=true 会让 IsModalUIOpen() 一直为真，导致后续失焦隐藏失效。
+            if (IsHandleCreated) SetForegroundWindow(Handle);
+            TrayNotifyRect tr;
+            if (fromKeyboard && TryGetTrayRect(out tr))
+                trayMenu.Show(new Point(tr.Left, tr.Top), ToolStripDropDownDirection.AboveLeft);
+            else
+                trayMenu.Show(Cursor.Position);
+            if (IsHandleCreated) PostMessage(Handle, WM_NULL, IntPtr.Zero, IntPtr.Zero);
         }
 
         /// <summary>打开配置所在文件夹（定位到当前实际使用的配置文件）</summary>
@@ -1878,6 +1986,7 @@ namespace StealthLine
         /// <summary>托盘唤回：恢复窗口并激活，使用户能立即翻行/拖动。</summary>
         private void RevealFromTray()
         {
+            if (isClosing || IsDisposed || Disposing) return;
             if (hiddenByAuto || !Visible) RevealFromAutoHide(); // 隐藏状态下直接走“显示”路径
             else RevealFromGlobalHotKey();
             Activate();
@@ -1893,6 +2002,7 @@ namespace StealthLine
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
+            if (isClosing || IsDisposed || Disposing) return; // 关闭过程中失焦不再触发隐藏，避免干扰 Close()
             if (!autoHideOn) return;
             if (DateTime.UtcNow < autoHideSuppressUntil) return;
             if (IsModalUIOpen() || !Visible || hiddenByAuto)
@@ -1903,8 +2013,9 @@ namespace StealthLine
             if (WindowState == FormWindowState.Minimized || !IsHandleCreated) return;
             hiddenByAuto = true; // 复用自动隐藏的恢复逻辑（Ctrl+Alt+R、托盘、悬停回显）
             autoHideRevealBounds = Bounds;
+            EnsureTrayIcon(); // 进入隐藏前确保托盘图标已注册，隐藏后可在任务栏 ^ 隐藏托盘找到
             Hide();
-            LogLine("失焦隐藏窗口: bounds=" + Bounds);
+            LogLine("失焦隐藏窗口: bounds=" + Bounds + " trayIconAdded=" + trayIconAdded);
         }
 
         /// <summary>自动跳转开关：开启时先弹出“N秒跳一行”频率设置，确定后按该频率定时向下翻行</summary>
